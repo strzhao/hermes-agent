@@ -76,8 +76,9 @@ def _same_answerers(leader: dict, follower: dict) -> bool:
 
 def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
                 timeout_s: int | None = None) -> str:
-    """Wait on *event* until it fires, the turn is interrupted, or approvals.timeout
-    elapses; returns ``"set"`` | ``"interrupted"`` | ``"timeout"``. Polls in ~1s
+    """Wait on *event* until it fires, the turn is interrupted, the owning
+    execute_code cell dies, or approvals.timeout elapses; returns ``"set"`` |
+    ``"interrupted"`` | ``"cell_dead"`` | ``"timeout"``. Polls in ~1s
     slices so activity heartbeats reach the agent's inactivity tracker every ~10s —
     otherwise the gateway watchdog kills the agent while the user is still
     responding (mirrors ``_wait_for_process()`` cadence). The loop is recorded as
@@ -87,7 +88,10 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
     fail-closed: the command does not run. Who caused it is read from the
     per-thread interrupt-cause channel (``get_interrupt_reason()``, a trusted fixed
     category), never inferred from message text, so the caller can report a
-    withdrawn prompt without inventing a user refusal."""
+    withdrawn prompt without inventing a user refusal. ``"cell_dead"`` is the same
+    fail-closed withdrawal for a wait whose owning execute_code cell was killed
+    mid-wait (#139062): the agent was told the cell's state was lost, so an answer
+    arriving now must not land its effect."""
     deadline = time.monotonic() + max(_ctx._get_approval_timeout() if timeout_s is None else timeout_s, 0)
     heartbeat = activity_heartbeat("waiting for user approval")
     with human_wait_window(session_key):
@@ -98,6 +102,10 @@ def _poll_event(event: threading.Event, session_key: str, *, interrupt_log: str,
             if is_interrupted():
                 logger.info(interrupt_log, session_key)
                 return "interrupted"
+            cell_dead = _ctx.current_cell_dead_cause()
+            if cell_dead is not None:
+                logger.info("Approval wait withdrawn — %s (session %s)", cell_dead, session_key)
+                return "cell_dead"
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return "timeout"
@@ -114,6 +122,8 @@ def _cancel_cause(state: str, entry) -> str | None:
     or a plain timeout."""
     if state == "interrupted":
         return get_interrupt_reason() or "turn interrupted"
+    if state == "cell_dead":
+        return _ctx.current_cell_dead_cause() or "the owning execute_code cell ended"
     if state == "set" and entry.result is None:
         return entry.cancelled or "the turn ended before the prompt was answered"
     return None
@@ -151,7 +161,7 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
     if state == "set" and leader.result is None and leader.expired:
         state = "timeout"
     cancelled = _cancel_cause(state, leader)
-    if state == "interrupted":
+    if state in ("interrupted", "cell_dead"):
         # Deny only OUR follower; the leader thread handles its own signal.
         choice, resolved = "deny", True
     elif state == "timeout":
@@ -159,6 +169,10 @@ def _await_coalesced_leader(session_key: str, leader, payload: dict):
     else:
         choice = leader.result
         resolved = choice is not None
+        if _ctx.current_cell_dead_cause() is not None and choice in ("once", "session", "always"):
+            # The grant was committed around the owning cell's death: void it rather than
+            # land the effect with no living cell to attribute it to (#139062).
+            choice, cancelled = "deny", cancelled or _ctx.current_cell_dead_cause()
     if choice == "once":
         # The post hook fires for the fresh prompt's own lifecycle, not here.
         return None
@@ -291,14 +305,20 @@ def _await_gateway_decision(session_key: str, notify_cb, approval_data: dict, *,
         state = _poll_event(entry.event, session_key, timeout_s=timeout_s,
                             interrupt_log="Approval wait interrupted — returning deny for session %s")
         cancelled = _cancel_cause(state, entry)
-        if state == "interrupted":
+        if state in ("interrupted", "cell_dead"):
             # Coalesced followers wake with the cause instead of a deny nobody issued.
             entry.cancelled = cancelled
             entry.event.set()
         choice = _drop_entry(state)
-        if state == "interrupted":
+        if state in ("interrupted", "cell_dead"):
             # Our own decision stays a fail-closed deny.
             choice = "deny"
+        elif _ctx.current_cell_dead_cause() is not None and choice in ("once", "session", "always"):
+            # The user answered around the owning cell's death (the poll observed the
+            # answer first, or the cell died in the settle window): void the grant —
+            # the effect would land after the agent was told the cell's state was
+            # lost (#139062). Reported as a withdrawal with the cause, not a user deny.
+            choice, cancelled = "deny", cancelled or _ctx.current_cell_dead_cause()
         # A choice that landed in the gap between the deadline check and leaving the queue is an answer,
         # not a timeout (#112548) — the same first-settlement rule as server_requests.send().
         resolved = state != "timeout" or choice is not None

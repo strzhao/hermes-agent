@@ -51,6 +51,12 @@ def prompt_dangerous_approval(command: str, description: str, timeout_seconds: i
     with human_input_request("approval", prompt=command) as human, human_wait_window():
         human.outcome = choice = _ask_human(command, description, timeout_seconds, allow_permanent,
                                             approval_callback, allow_session, smart_denied, title=title)
+        dead = _ctx.current_cell_dead_cause()
+        if dead is not None and choice in ("once", "session", "always"):
+            # The blocking prompt cannot be retracted mid-render, but its answer can be
+            # voided before the caller acts: the execute_code cell that asked was killed
+            # while the human pondered, so the sanctioned effect must not land (#139062).
+            human.outcome = choice = Unanswered(dead)
         return choice
 
 

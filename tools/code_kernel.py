@@ -315,6 +315,11 @@ class CellAuthority:
         return self.ctx.run(self._invoke, tool_name, tool_args)
 
     def _invoke(self, tool_name: str, tool_args: dict) -> str:
+        # Expose this cell's liveness to any approval wait the call blocks in, so an
+        # approval answered after the cell was killed can be voided instead of landing
+        # its effect unattributed (#139062).
+        from approval.context import reset_current_cell_token, set_current_cell_token
+        cell_token = set_current_cell_token(self)
         previous = None
         if self._callbacks:
             try:
@@ -333,6 +338,7 @@ class CellAuthority:
                 identity["conversation_id"] = self.conversation_id
             return dispatch_sandbox_call(tool_name, tool_args, self.task_id, **identity)
         finally:
+            reset_current_cell_token(cell_token)
             if previous is not None:
                 try:
                     for setter, cb in previous:

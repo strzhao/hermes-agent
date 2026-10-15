@@ -615,6 +615,11 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
     sandbox_dir = f"{_env_temp_dir(env)}/hermes_exec_{uuid.uuid4().hex[:12]}"
     quoted_sandbox_dir = shlex.quote(sandbox_dir)
     tool_call_counter, tool_call_log, stop_event, rpc_thread = [0], [], threading.Event(), None
+    # Binds this execution's cell to the approval seam (#139062); retired in the finally
+    # below so an approval answered after the script was killed lands nothing.
+    from approval.context import CellLiveness, reset_current_cell_token, set_current_cell_token
+    cell_liveness = CellLiveness()
+    liveness_token = set_current_cell_token(cell_liveness)
     try:
         # Private dirs: the sandbox lives under a shared temp dir and carries the
         # RPC token (in req files) and tool results. Fail closed on setup
@@ -627,7 +632,7 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
         _remote_write(env, f"{sandbox_dir}/script.py", code, check=True)
         # Wrapped so the thread inherits the turn's approval context + callbacks
         # (tools.context) — else sandbox RPC tool calls lose approval routing.
-        # See #30882.
+        # See #30882. The liveness flag above rides the same captured context.
         rpc_thread = threading.Thread(
             target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
             args=(env, f"{sandbox_dir}/rpc", effective_task_id, tool_call_log, tool_call_counter,
@@ -648,9 +653,11 @@ def _run_remote_per_call(env, env_type: str, code: str, effective_task_id: str,
     except Exception as exc:
         return _remote_failure(exc, exec_start, tool_call_counter[0])
     finally:
+        cell_liveness.retire()
         stop_event.set()
         if rpc_thread is not None:
             rpc_thread.join(timeout=5)
+        reset_current_cell_token(liveness_token)
         try:
             env.execute(f"rm -rf {quoted_sandbox_dir}", cwd="/", timeout=15)
         except Exception:

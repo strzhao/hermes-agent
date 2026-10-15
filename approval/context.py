@@ -179,6 +179,49 @@ def reset_current_observability_context(tokens: _Tokens) -> None:
     _approval_tool_call_id.reset(tool_token)
     _approval_turn_id.reset(turn_token)
 
+# The execute_code cell a context's nested tool calls belong to. A local session
+# kernel's CellAuthority binds itself here for each RPC dispatch; a remote kernel's
+# (or per-call sandbox's) RPC thread binds a per-cell ``CellLiveness`` for the cell's
+# duration. Approval waits consult it so an approval outliving its cell — the cell
+# timed out, the kernel was killed, the agent was told the state was lost — can never
+# land its effect afterwards with no living cell to attribute it to (#139062).
+_cell_token: contextvars.ContextVar = _ctx("execute_code_cell_token", None)
+
+
+class CellLiveness:
+    """Mutable liveness flag binding one execute_code cell to the approval waits its
+    nested tool calls block in. Retired exactly when the cell settles; shares the
+    ``active`` contract with ``tools.code_kernel.CellAuthority`` so the approval seam
+    treats both token forms identically."""
+
+    __slots__ = ("active",)
+
+    def __init__(self) -> None:
+        self.active = True
+
+    def retire(self) -> None:
+        self.active = False
+
+
+def set_current_cell_token(token) -> contextvars.Token:
+    """Bind the owning execute_code cell's liveness token to the current context."""
+    return _cell_token.set(token)
+
+
+def reset_current_cell_token(token: contextvars.Token) -> None:
+    """Restore the prior cell token (``None`` outside any cell dispatch)."""
+    _cell_token.reset(token)
+
+
+def current_cell_dead_cause() -> str | None:
+    """Why an approval wait under the current context must abandon, else ``None``.
+    Fail-open: no token (not a cell dispatch) or a live token changes nothing."""
+    token = _cell_token.get()
+    if token is None or getattr(token, "active", True):
+        return None
+    return ("the execute_code cell that requested it was killed (timeout/interrupt) "
+            "before the approval was answered")
+
 
 def get_current_session_key(default: str = "default") -> str:
     """Return the active session key: approval contextvar → session_context → os.environ."""

@@ -402,6 +402,7 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
     from tools.code_execution_rpc import tool_errors_since
     from tools.code_execution_tool import _rpc_poll_loop
     from tools.context import propagate_context_to_thread
+    from approval.context import CellLiveness, reset_current_cell_token, set_current_cell_token
     # Clean stale tool-RPC requests from a previous cell before arming this cell's poll loop, so
     # a background thread the last cell leaked cannot smuggle a call into this authority window.
     q_rpc = shlex.quote(kernel.kernel_dir + '/rpc')
@@ -411,7 +412,11 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
         pass
     tool_call_counter, tool_call_log, stop_event = [0], [], threading.Event()
     # Per-cell RPC thread carrying THIS call's approval/session context — the remote analogue
-    # of CellAuthority: authority lives exactly as long as the cell's poll loop.
+    # of CellAuthority: authority lives exactly as long as the cell's poll loop. The liveness
+    # flag is the remote half of #139062: bound before the thread's context is captured,
+    # retired when the cell settles, so an approval outliving the cell can never land.
+    cell_liveness = CellLiveness()
+    liveness_token = set_current_cell_token(cell_liveness)
     rpc_thread = threading.Thread(
         target=propagate_context_to_thread(_rpc_poll_loop), daemon=True,
         args=(env, f"{kernel.kernel_dir}/rpc", task_env_id, tool_call_log, tool_call_counter,
@@ -430,8 +435,10 @@ def _run_attached_cell(kernel: RemoteKernel, key: tuple, code: str, *, env, task
         _REGISTRY.discard(key, kernel)
         raise
     finally:
+        cell_liveness.retire()
         stop_event.set()
         rpc_thread.join(timeout=5)
+        reset_current_cell_token(liveness_token)
     kernel_info: dict[str, Any] = {"reused": reused, "remote": True}
     result: dict[str, Any] = {
         "status": "error", "stdout": cell_payload.get("stdout", ""), "stderr": cell_payload.get("stderr", ""),
