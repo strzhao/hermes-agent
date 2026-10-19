@@ -256,22 +256,37 @@ class GatewayNotificationsMixin(GatewayUpdateNotificationsMixin, GatewayNotifica
             if image_paths:
                 try:
                     images = [(f"file://{_quote(p)}", "") for p in image_paths]
-                    await adapter.send_multiple_images(chat_id=chat_id, images=images, metadata=_thread_meta)
+                    result = await adapter.send_multiple_images(chat_id=chat_id, images=images, metadata=_thread_meta)
                 except Exception as e:
                     logger.warning("[%s] Post-stream image batch delivery failed: %s", adapter.name, e)
+                else:
+                    # Adapters like weixin report failure by returning success=False, not raising;
+                    # the user notice below is best-effort and never a new rejection path.
+                    if _send_failed(result):
+                        logger.warning("[%s] Post-stream image batch delivery failed: %s", adapter.name, _send_error(result))
+                        with contextlib.suppress(Exception):
+                            await adapter._notify_media_delivery_failure(chat_id, image_paths[0], metadata=_thread_meta)
             for media_path, is_voice in non_image_media:
                 try:
                     ext = Path(media_path).suffix.lower()
                     if should_send_media_as_audio(event.source.platform, ext, is_voice=is_voice):
-                        await adapter.send_voice(
+                        result = await adapter.send_voice(
                             chat_id=chat_id, audio_path=media_path, metadata=_thread_meta, is_voice=is_voice,
                         )
                     elif ext in _VIDEO_EXTS:
-                        await adapter.send_video(chat_id=chat_id, video_path=media_path, metadata=_thread_meta)
+                        result = await adapter.send_video(chat_id=chat_id, video_path=media_path, metadata=_thread_meta)
                     else:
-                        await adapter.send_document(chat_id=chat_id, file_path=media_path, metadata=_thread_meta)
+                        result = await adapter.send_document(chat_id=chat_id, file_path=media_path, metadata=_thread_meta)
                 except Exception as e:
                     logger.warning("[%s] Post-stream media delivery failed: %s", adapter.name, e)
+                else:
+                    # Same return-not-raise contract; is_voice rides along so a voice drop is not
+                    # misreported as a plain file drop.
+                    if _send_failed(result):
+                        logger.warning("[%s] Post-stream media delivery failed: %s", adapter.name, _send_error(result))
+                        with contextlib.suppress(Exception):
+                            await adapter._notify_media_delivery_failure(
+                                chat_id, media_path, is_voice=is_voice, metadata=_thread_meta)
 
 
     async def _deliver_queued_first_response(
