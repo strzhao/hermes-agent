@@ -341,11 +341,39 @@ def _file_metadata(resolved: str) -> tuple | None:
         return None
 
 
+def _live_db(resolved: str) -> bool:
+    """True when the tracked-connection registry holds open connections on this path
+    (or on a database this path is a WAL sidecar of).
+
+    Best effort: an import failure just means "not known to be live" and the
+    hash proceeds as before."""
+    try:
+        from hermes_cli.sqlite_safe_read import has_live_connection
+    except Exception:
+        return False
+    try:
+        return has_live_connection(resolved)
+    except Exception:
+        return False
+
+
 def _file_version(resolved: str) -> tuple | None:
-    """A byte snapshot, not just mtime (editors/copy tools can preserve that)."""
+    """A byte snapshot, not just mtime (editors/copy tools can preserve that).
+
+    A database this process holds open is never hashed: closing any descriptor
+    of a file cancels every POSIX (fcntl) lock this process holds on it
+    (sqlite.org howtocorrupt.html §2.2), so hashing a live database would drop
+    the SHARED lock of its own connections. The tracked-connection registry
+    (``hermes_cli.sqlite_safe_read``) knows which databases this process has
+    open; without a version no full-write baseline is recorded and
+    ``write_file``'s staleness gate stays conservatively closed — the same
+    treatment an un-baselineable file already gets (#162877).
+    """
     if not _on_host(resolved):
         return None
     try:
+        if _live_db(resolved):
+            return None
         if not stat.S_ISREG(os.stat(resolved).st_mode):
             return None
         fd = os.open(resolved, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
