@@ -90,6 +90,9 @@ class _ModelSwitchContext:
     user_provs: Any = None
     custom_provs: Any = None
     excluded_provs: list = dataclasses.field(default_factory=list)
+    # The owning profile's home on a multiplexed runner: off-loop credential reads (pool-row
+    # route override) resolve inside its scope (#169820). None = plain single-profile path.
+    profile_home: Any = None
 
     def read_config(self) -> None:
         """Fill the current route from ``config_path``; fail-open to the defaults."""
@@ -164,13 +167,27 @@ class GatewayModelCommandsMixin:
         if skew_error:
             return None, skew_error
         # Off-loop: switch_model() can hit a synchronous models.dev fetch (15s) on a cold cache.
-        result = await asyncio.to_thread(
-            switch_model, raw_input=raw_input, current_provider=ctx.current_provider,
-            current_model=ctx.current_model, current_base_url=ctx.current_base_url,
-            current_api_key=ctx.current_api_key, is_global=ctx.persist_global,
-            explicit_provider=explicit_provider, user_providers=ctx.user_provs,
-            custom_providers=ctx.custom_provs,
-        )
+        def _run_switch():
+            from gateway.run import _profile_runtime_scope
+
+            profile_home = getattr(ctx, "profile_home", None)
+            if profile_home is None:
+                return switch_model(raw_input=raw_input, current_provider=ctx.current_provider,
+                                    current_model=ctx.current_model, current_base_url=ctx.current_base_url,
+                                    current_api_key=ctx.current_api_key, is_global=ctx.persist_global,
+                                    explicit_provider=explicit_provider, user_providers=ctx.user_provs,
+                                    custom_providers=ctx.custom_provs)
+            # A pool-row credential read (route override) must resolve inside the owning
+            # profile's scope: this off-loop arm is the one /model path left outside it
+            # (#169820 — the picker callback and the usage-limit tap already bind it).
+            with _profile_runtime_scope(profile_home):
+                return switch_model(raw_input=raw_input, current_provider=ctx.current_provider,
+                                    current_model=ctx.current_model, current_base_url=ctx.current_base_url,
+                                    current_api_key=ctx.current_api_key, is_global=ctx.persist_global,
+                                    explicit_provider=explicit_provider, user_providers=ctx.user_provs,
+                                    custom_providers=ctx.custom_provs)
+
+        result = await asyncio.to_thread(_run_switch)
         if not result.success:
             return None, t("gateway.model.error_prefix", error=result.error_message)
         try:
@@ -647,6 +664,7 @@ class GatewayModelCommandsMixin:
             session_key=session_key,
             source=source,
             config_path=(profile_home or _hermes_home) / "config.yaml",
+            profile_home=profile_home,
             persist_global=resolve_persist_behavior(
                 request.is_global, request.is_session, is_once=request.is_once,
                 explicit_provider=request.explicit_provider,
@@ -808,7 +826,8 @@ class GatewayModelCommandsMixin:
         if getattr(getattr(self, "config", None), "multiplex_profiles", False):
             profile_home = self._resolve_profile_home_for_source(event.source)
         ctx = _ModelSwitchContext(session_key=session_key, source=source,
-                                  config_path=(profile_home or _hermes_home) / "config.yaml", persist_global=False)
+                                  config_path=(profile_home or _hermes_home) / "config.yaml", persist_global=False,
+                                  profile_home=profile_home)
 
         async def _switch() -> str:
             ctx.read_config()
