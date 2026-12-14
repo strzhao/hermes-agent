@@ -16,12 +16,14 @@ def _write_auth_store(tmp_path, payload: dict) -> None:
     (hermes_home / "auth.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 def _entry(
-    error_code: int,
+    error_code: int | None,
     *,
     age_seconds: float,
     cred_id: str = "cred-1",
     priority: int = 0,
     failure_reason: str | None = None,
+    token: str | None = None,
+    status: str = "exhausted",
 ) -> dict:
     entry = {
         "id": cred_id,
@@ -29,9 +31,9 @@ def _entry(
         "auth_type": "api_key",
         "priority": priority,
         "source": "manual",
-        "access_token": "***",
+        "access_token": token or f"sk-{cred_id}",
         "base_url": "https://openrouter.ai/api/v1",
-        "last_status": "exhausted",
+        "last_status": status,
         "last_status_at": time.time() - age_seconds,
         "last_error_code": error_code,
     }
@@ -119,7 +121,12 @@ def test_sole_credential_next_available_at_uses_short_cooldown(tmp_path, monkeyp
 
 def test_multi_key_429_keeps_full_bench(tmp_path, monkeypatch):
     """With more than one non-DEAD entry there IS something to rotate to, so the
-    short cooldown must not kick in — both recently-throttled keys stay benched."""
+    short cooldown must not kick in — both recently-throttled keys stay benched.
+
+    The two rows carry genuinely DISTINCT tokens: a shared placeholder token
+    would make this a twin pool (one key), which is the sole-credential case
+    the short cooldown exists for.
+    """
     pool = _load(
         tmp_path,
         monkeypatch,
@@ -130,6 +137,63 @@ def test_multi_key_429_keeps_full_bench(tmp_path, monkeypatch):
     )
     assert pool.has_available() is False
     assert pool.select() is None
+
+
+def test_twin_entries_sharing_one_key_429_recovers_after_short_cooldown(tmp_path, monkeypatch):
+    """Twin rows sharing ONE runtime key (an explicit entry plus a
+    ``model_config`` row auto-seeded from the same ``model.api_key``) have
+    nothing to rotate to: the sole-credential short cooldown applies.
+
+    Entry-counting treats the pair as 2 live entries and benches the only key
+    for the full hour instead (#169551).
+    """
+    pool = _load(
+        tmp_path,
+        monkeypatch,
+        [
+            _entry(429, age_seconds=90, cred_id="cred-1", token="sk-twin", priority=0),
+            _entry(429, age_seconds=90, cred_id="cred-2", token="sk-twin", priority=1),
+        ],
+    )
+    entry = pool.select()
+    assert entry is not None
+    assert entry.last_status == "ok"
+
+
+def test_live_429_mark_on_shared_key_benches_sole_window_not_hour(tmp_path, monkeypatch):
+    """A live ``_mark_failed_entry`` 429 benches the failed key AND its
+    same-key sibling (by-design dedupe of the depleted key), so with one
+    distinct key the pool's wait must reflect the sole-credential cooldown,
+    not ~1h — twin rows must not defeat the short cooldown through counting
+    (#169551)."""
+    from agent.credential_pool import EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS
+
+    pool = _load(
+        tmp_path,
+        monkeypatch,
+        [
+            _entry(None, age_seconds=0, cred_id="cred-1", token="sk-twin", priority=0, status="ok"),
+            _entry(None, age_seconds=0, cred_id="cred-2", token="sk-twin", priority=1, status="ok"),
+        ],
+    )
+    entries = pool.entries()
+    assert all(e.last_status != "exhausted" for e in entries), "fixture must start healthy"
+    result = pool._mark_failed_entry(
+        status_code=429,
+        error_context={"reason": "quota exceeded for this key"},
+        api_key_hint="sk-twin",
+    )
+    assert result is not None
+    marked = {e.id: (e.last_status, e.last_error_code) for e in pool.entries()}
+    assert marked["cred-1"][0] == "exhausted" and marked["cred-1"][1] == 429
+    assert marked["cred-2"][0] == "exhausted", "sibling sharing the failed key must also be benched"
+    next_at = pool.next_available_at()
+    assert next_at is not None
+    remaining = next_at - time.time()
+    assert remaining < EXHAUSTED_TTL_SOLE_CREDENTIAL_SECONDS, (
+        f"next_available_at returned {remaining:.0f}s remaining — twin rows turned the "
+        "sole-credential 60s cooldown into a ~1h bench"
+    )
 
 # ── #82154: UNVERIFIED billing must not keep the one-hour bench ──────────────
 # Anthropic's "out of extra usage" 400 is ambiguous: the same body is returned
