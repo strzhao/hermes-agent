@@ -24,6 +24,23 @@ def _fail(msg: str, exit_code: int | None = None) -> int:
     return _FAILURE_EXIT
 
 
+def _file_read_block_error(path: str) -> Optional[str]:
+    """Return the read-gate deny reason for ``path`` (best-effort, None when unavailable).
+
+    Mirrors the agent-side file tools: lazy-import the shared read gate so the CLI
+    file path stays usable when the gate's import graph is unavailable (same
+    best-effort semantics as ``agent.file_safety.raise_if_read_blocked``).
+    """
+    try:
+        from agent.file_safety import get_read_block_error
+    except Exception:
+        return None
+    try:
+        return get_read_block_error(path)
+    except Exception:
+        return None
+
+
 def _read_message_body(positional: Optional[str], file_path: Optional[str]) -> Optional[str]:
     """Resolve the message body: positional arg, then ``--file PATH`` / ``--file -`` (stdin), then
     piped stdin when not attached to a TTY. ``None`` when nothing is available (a usage error)."""
@@ -32,6 +49,13 @@ def _read_message_body(positional: Optional[str], file_path: Optional[str]) -> O
     if file_path:
         if file_path == "-":
             return sys.stdin.read()
+        blocked = _file_read_block_error(file_path)
+        if blocked:
+            _fail(
+                f"hermes send: {blocked}\n"
+                "--file puts the message body into chat, so credential files get the "
+                "same treatment as the agent-side file tools.",
+                _USAGE_EXIT)
         try:
             return Path(file_path).read_text(encoding="utf-8-sig")
         except UnicodeDecodeError:
