@@ -747,7 +747,8 @@ def detect_stale_running(
         "WHERE t.status = 'running'"
     ).fetchall()
 
-    from hermes_cli.kanban_owner_recovery import owner_reclaim_blocked, owner_reclaim_blocked_after_kill
+    from hermes_cli.kanban_owner_recovery import (
+        managed_run_interrupted, owner_reclaim_blocked, owner_reclaim_blocked_after_kill)
     for row in rows:
         if owner_reclaim_blocked(conn, row["id"]):
             continue
@@ -781,6 +782,47 @@ def detect_stale_running(
         with _kb.write_txn(conn):
             # Again under the write lock, after the termination wait (see enforce_max_runtime).
             if owner_reclaim_blocked_after_kill(conn, tid, signalled=bool(termination.get("termination_attempted"))):
+                continue
+            # A run whose own verified worker_result says it was deliberately interrupted is
+            # not a fault: park it blocked for human review instead of requeueing it. An
+            # unverified exit (a bare 130 is also a shell's SIGINT echo) keeps the plain
+            # release below, unchanged — fail open when the evidence does not hold.
+            verified = managed_run_interrupted(conn, tid, pid, row["claim_lock"])
+            if verified is not None:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'blocked', claim_lock = NULL, "
+                    "claim_expires = NULL "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND claim_lock IS ?",
+                    (tid, row["claim_lock"]),
+                )
+                if cur.rowcount != 1:
+                    continue
+                payload = {
+                    "elapsed_seconds": int(elapsed),
+                    "last_heartbeat_at": _kb._opt_int(last_hb),
+                    "heartbeat_age_seconds": _kb._opt_int(hb_age),
+                    "timeout_seconds": stale_timeout_seconds,
+                    "pid": int(pid) if pid else None,
+                    "retry_status": "blocked",
+                    "exit_code": verified.get("exit_code"),
+                    "interrupted": True,
+                    "managed": True,
+                }
+                payload.update(termination)
+                run_id = _kb._end_run(
+                    conn, tid,
+                    outcome="blocked", status="blocked",
+                    error=(
+                        f"pid {int(pid)} exited {verified.get('exit_code')} on a verified "
+                        "deliberate interruption — parked for review"
+                    ),
+                    metadata=payload,
+                )
+                _kb._append_event(conn, tid, "parked", payload, run_id=run_id)
+                # The card factually left ``running``; the stale path never counted a
+                # failure, and blocked does not respawn, so nothing follows this.
+                reclaimed.append(tid)
                 continue
             retry_status = _kb._retry_status_for_run(conn, tid)
             cur = conn.execute(
@@ -1019,25 +1061,35 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    parked: bool = False
+    """The run's own verified ``worker_result`` says it was deliberately interrupted:
+    the card is parked ``blocked`` for human review — no respawn, no failure budget."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # doesn't show a phantom crash for a quota wall; a parked card left ``running``
+        # on purpose, so it is recorded ``blocked`` — likewise no phantom crash.
+        if self.parked:
+            return "blocked"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
 def _classify_dead_worker(
     pid: int, claimer: Optional[str], exit_code=None, *, task_id: Optional[str] = None,
-    board: Optional[str] = None,
+    board: Optional[str] = None, conn: Optional[sqlite3.Connection] = None,
+    claim_lock: Optional[str] = None,
 ) -> _DeadWorker:
     """Map a dead worker's reaped exit status to its reclaim bookkeeping.
 
     A clean exit or a crash carries the worker's own last output (``worker_output``
     in the event payload, appended to the error text) so the board and the retry
     worker see WHY instead of a bare label; a rate-limited requeue does not need it.
+    ``conn``/``claim_lock`` opt a caller into the verified-interruption park: without
+    them the classification never consults the run's event stream.
     """
-    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board)
+    dead = _classify_dead_worker_exit(pid, claimer, exit_code, task_id=task_id, board=board,
+                                      conn=conn, claim_lock=claim_lock)
     if task_id and not dead.rate_limited:
         worker_output = _worker_final_output(task_id, board=board)
         if worker_output:
@@ -1053,6 +1105,8 @@ def _classify_dead_worker_exit(
     *,
     task_id: Optional[str] = None,
     board: Optional[str] = None,
+    conn: Optional[sqlite3.Connection] = None,
+    claim_lock: Optional[str] = None,
 ) -> _DeadWorker:
     """Exit status -> reclaim bookkeeping, before the worker's own words are folded in.
 
@@ -1062,6 +1116,10 @@ def _classify_dead_worker_exit(
     the worker left in its log instead, so the same death gets the same booking (protocol
     violation / rate-limit requeue / crash) as under the gateway-embedded dispatcher. A worker
     that never reached its exit epilogue (killed, OOM) leaves no trailer and stays a plain crash.
+
+    With ``conn``/``claim_lock`` supplied, a run whose own verified ``worker_result`` says it
+    was deliberately interrupted parks instead of crashing — a bare 130 is also a shell's
+    SIGINT echo, so only the verified payload may park.
     """
     kind, code = _classify_worker_exit(pid)
     if exit_code is not None:
@@ -1104,6 +1162,20 @@ def _classify_dead_worker_exit(
             {"pid": pid, "claimer": claimer, "exit_kind": kind, "exit_code": code, "terminal_provider": True},
             terminal_provider=True,
         )
+    if conn is not None and claim_lock is not None and task_id:
+        from hermes_cli.kanban_owner_recovery import managed_run_interrupted
+        if managed_run_interrupted(conn, task_id, pid, claim_lock) is not None:
+            # A run that recorded its own deliberate interruption is not a fault: park it
+            # for human review with zero failure budget. The worker_pid column is left for
+            # the same reason _end_run keeps it — OS evidence, not a respawn anchor.
+            return _DeadWorker(
+                kind, code,
+                f"pid {pid} exited {code} on a verified deliberate interruption — parked for review",
+                "parked",
+                {"pid": pid, "claimer": claimer, "exit_code": code,
+                 "interrupted": True, "managed": True},
+                parked=True,
+            )
     if kind == "nonzero_exit":
         error_text = f"pid {pid} exited with code {code}"
     elif kind == "signaled":
@@ -1161,17 +1233,30 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             pid = int(row["worker_pid"])
             # A managed run's authority-recorded exit (its bound interpreter's, under this claim).
             exit_code = managed_run_exit_code(conn, row["id"], pid, row["claim_lock"])
-            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board)
+            dead = _classify_dead_worker(pid, row["claim_lock"], exit_code, task_id=row["id"], board=board,
+                                         conn=conn, claim_lock=row["claim_lock"])
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
-            dead.event_payload["retry_status"] = retry_status
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
-            )
+            # A parked card never requeues, so its payload names where it actually went.
+            dead.event_payload["retry_status"] = "blocked" if dead.parked else retry_status
+            if dead.parked:
+                # Keep worker_pid/worker_started_at: the OS fingerprint is the evidence a
+                # human reviews, and a blocked card does not respawn from it.
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'blocked', claim_lock = NULL, "
+                    "claim_expires = NULL "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND worker_pid = ? AND claim_lock IS ?",
+                    (row["id"], pid, row["claim_lock"]),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = ?, claim_lock = NULL, "
+                    "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND worker_pid = ? AND claim_lock IS ?",
+                    (retry_status, row["id"], pid, row["claim_lock"]),
+                )
             if cur.rowcount != 1:
                 continue
             run_id = _kb._end_run(
@@ -1191,19 +1276,23 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or dead.protocol_violation or dead.parked:
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``
                 # for the board UI and the retry worker (``check_respawn_guard``
                 # judges a rate-limited run by its outcome, not this text); a
                 # below-budget protocol violation never reaches
                 # ``_record_task_failure``, which stamps this column otherwise.
+                # ``parked`` joins for the same reason: the board shows the park cause
+                # for the human review it waits on, and spends no failure budget.
                 conn.execute(
                     "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
                     (dead.error_text[:500], row["id"]),
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
-            else:
+            elif not dead.parked:
+                # Parked cards join neither sweep list: no crash to account against the
+                # breaker, no requeue to report.
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
     return sweep

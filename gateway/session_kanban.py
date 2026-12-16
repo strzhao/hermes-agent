@@ -288,10 +288,13 @@ def _run_worker_turns(agent, frame, history):
                                           **({'task_id': task_id} if task_id else {}),
                                           **({'turn_author': author} if author is not None else {}))
     from hermes_cli.turn_exit import credential_failure_flags, turn_exit_code
-    code, last_output, steer = 1, '', None
+    code, last_output, steer, interrupted = 1, '', None, False
     try:
         result = _run_task_turns(agent, frame, history, context)
         code = turn_exit_code(result, kanban_worker=True)
+        # The interrupted fact must reach the recorded payload: a deliberately cut turn
+        # (exit 130) is evidence the reclaim paths park on, never a crash to retry.
+        interrupted = isinstance(result, dict) and bool(result.get('interrupted'))
         if isinstance(result, dict):
             # Redact before the tail cut: a cut through a PEM header or a token prefix
             # leaves a body the redactor no longer recognises.
@@ -305,7 +308,7 @@ def _run_worker_turns(agent, frame, history):
         code = turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc))
         raise
     finally:
-        _record_worker_result(context, code, last_output, steer)
+        _record_worker_result(context, code, last_output, steer, interrupted)
 
 
 def record_start_failure(frame, exc):
@@ -318,7 +321,7 @@ def record_start_failure(frame, exc):
     _record_worker_result(context, turn_exit_code(None, kanban_worker=True, **credential_failure_flags(exc)), '')
 
 
-def _record_worker_result(context, code, last_output, pending_steer=None):
+def _record_worker_result(context, code, last_output, pending_steer=None, interrupted=False):
     _TURNS_DONE.set()
     import os
     from hermes_cli.kanban_db_connect import connect_closing
@@ -327,9 +330,12 @@ def _record_worker_result(context, code, last_output, pending_steer=None):
         if _bound_worker_matches(conn, context):
             # Closing a run clears its claim/PID and replaces metadata; keep the
             # result in the immutable attempt event stream instead.
+            # ``interrupted`` rides sparse, like ``pending_steer``: the key exists only
+            # for a deliberately cut turn, so its absence is itself "no interruption".
             kb._append_event(conn, context['task_id'], 'worker_result',
                 {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output, **({'pending_steer': pending_steer} if pending_steer else {})},
+                 'last_output': last_output, **({'pending_steer': pending_steer} if pending_steer else {}),
+                 **({'interrupted': True} if interrupted else {})},
                 run_id=context['run_id'])
 
 

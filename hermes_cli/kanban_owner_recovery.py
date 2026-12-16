@@ -285,6 +285,36 @@ def owner_reclaim_blocked_after_kill(conn, task_id, *, signalled: bool) -> bool:
     return owner_reclaim_blocked(conn, task_id, crash_sweep=signalled)
 
 
+def _managed_run_result(conn, task_id, worker_pid, claim_lock):
+    """The ``worker_result`` payload that speaks for the task's CURRENT run, else ``{}``.
+
+    Shared binding core of the managed-run readers: a recorded result is evidence only
+    under the same claim and from a pid of this run — the dispatcher's own worker, or the
+    owner-side interpreter ``worker_bound`` recorded under that claim
+    (``session_kanban._record_worker_result`` writes the interpreter's pid, never the
+    spawned submitter's ``tasks.worker_pid``). ``{}`` means "no evidence", the
+    ``_latest_run_event`` convention. The interrupted gate deliberately lives in
+    :func:`managed_run_interrupted`, not here, so :func:`managed_run_exit_code` keeps
+    returning plain exit codes for runs that were not interrupted.
+    """
+    result = _latest_run_event(conn, task_id, 'worker_result')
+    bound = _latest_run_event(conn, task_id, 'worker_bound')
+    pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
+    return result if result.get('claim_lock') == claim_lock and result.get('pid') in pids else {}
+
+
+def managed_run_interrupted(conn, task_id, worker_pid, claim_lock):
+    """The verified ``worker_result`` payload of a deliberate interruption, else ``None``.
+
+    Only a payload this run wrote under this claim carrying ``interrupted: True`` counts
+    (strict ``is`` — a truthy non-True value is never promoted). A bare 130 exit is also
+    what a shell echoes for SIGINT, so an unverified exit is not interruption evidence:
+    callers fail open to their crash/release handling on ``None``.
+    """
+    result = _managed_run_result(conn, task_id, worker_pid, claim_lock)
+    return result if result.get('interrupted') is True else None
+
+
 def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     """The exit code a managed run's authority recorded for the task's CURRENT run, else None.
 
@@ -294,16 +324,4 @@ def managed_run_exit_code(conn, task_id, worker_pid, claim_lock):
     the dispatcher's own worker, or the owner-side interpreter ``worker_bound`` recorded under
     that claim — ``session_kanban._record_worker_result`` writes the interpreter's pid, never the
     spawned submitter's ``tasks.worker_pid``."""
-    def latest(kind):
-        row = conn.execute(
-            "SELECT e.payload FROM task_events e JOIN tasks t ON t.current_run_id=e.run_id "
-            "WHERE t.id=? AND e.task_id=t.id AND e.kind=? ORDER BY e.id DESC LIMIT 1", (task_id, kind)).fetchone()
-        try:
-            payload = json.loads(row['payload']) if row else {}
-        except ValueError:
-            return {}
-        return payload if isinstance(payload, dict) else {}
-
-    result, bound = latest('worker_result'), latest('worker_bound')
-    pids = {worker_pid, *([bound.get('pid')] if bound.get('claim_lock') == claim_lock else [])}
-    return result.get('exit_code') if result.get('claim_lock') == claim_lock and result.get('pid') in pids else None
+    return _managed_run_result(conn, task_id, worker_pid, claim_lock).get('exit_code')
