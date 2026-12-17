@@ -6,6 +6,7 @@ import json
 from typing import Any, Iterable
 from session_rules.turns import _STEER_MARKER_LEAD, MODEL_ONLY_DISPLAY_METADATA_KEY, STEER_DISPLAY_KIND, message_uid_or_none
 from persistence.sqlite._schema_ddl import _sql_json_extract
+from persistence.sqlite.conversation._store.identity import _uid_list
 
 
 _ORIGINAL_VISIBLE_SQL = (
@@ -150,3 +151,67 @@ def _later_tool_copy_ids(db: Any, rows: Iterable[Any]) -> set[int]:
 
     return {row["id"] for row in candidates
             if row["message_uid"] and row["display_order"] is not None and later_copy(row)}
+
+
+def fold_absorbed_or_carrier(row, key: Any, first_by_uid: dict,
+                             absorbed_heads: dict[str, str]) -> Any | None:
+    """The non-summary merge's share of the display fold (#171054), judged after the summary-carrier rule:
+    a merge that keeps its ``message_uid`` but not its content is a copy of the first row with that uid, and
+    a row it absorbed is a copy of the same message. *absorbed_heads*: absorbed uid -> that head uid, from
+    :func:`absorbed_heads_from_rows` / :func:`absorbed_heads_for_session`. Returns the generation *row* folds
+    into (non-None: the caller adopts it); ``None`` = no fold, the caller's remaining rules apply. The order
+    is pinned: an absorbed ARCHIVED row (``compacted == 1`` — a live absorbed row still paints on its own)
+    folds first, then the carrier joins its head's generation or founds one when no display row declares its
+    uid any more (the head itself rewound). A summary carrier never gets here: the caller's summary branch
+    returns first."""
+    uid = row["message_uid"]
+    if row["_compressed_summary"] or not uid:
+        return None
+    head = absorbed_heads.get(uid)
+    if head is not None and row["compacted"] == 1 and head in first_by_uid:
+        return first_by_uid[head]
+    if not _uid_list(row["absorbed_message_uids"]):
+        return None
+    if uid in first_by_uid:
+        return first_by_uid[uid]
+    first_by_uid.setdefault(uid, key)
+    return key
+
+
+def absorbed_heads_from_rows(rows: Iterable[Any]) -> dict[str, str]:
+    """Absorbed uid -> the head uid of the display-visible non-summary carrier that absorbed it, the
+    pre-scan :func:`fold_absorbed_or_carrier` folds an archived absorbed row by. Rows come in ``id`` order
+    and the first absorbing carrier owns a uid. Visibility (``active == 1 or compacted == 1``) is decided
+    BEFORE ``_compressed_summary`` is read: the removed rows ``_with_removed_identities`` merges in carry
+    identity columns only and no such flag, so reading it first is a KeyError (the ``later_tool_copy_ids``
+    keys() guard pattern). Rows without a ``compacted`` column (the audit read folds everything) fold
+    nothing."""
+    heads: dict[str, str] = {}
+    rows = list(rows)
+    if not rows or "compacted" not in rows[0].keys():
+        return heads
+    for row in rows:
+        if row["active"] != 1 and row["compacted"] != 1:
+            continue  # removed rows have no _compressed_summary column: visibility first, always
+        uid = row["message_uid"]
+        if not uid or row["_compressed_summary"]:
+            continue
+        for absorbed in _uid_list(row["absorbed_message_uids"]):
+            heads.setdefault(absorbed, uid)
+    return heads
+
+
+def absorbed_heads_for_session(conn, session_id: str) -> dict[str, str]:
+    """SQL twin of :func:`absorbed_heads_from_rows` for the write path (:meth:`_reconcile_display_orders`
+    folds stored identities and slots with it): one indexed query over the session's display-visible
+    non-summary carriers."""
+    heads: dict[str, str] = {}
+    for row in conn.execute(
+            "SELECT message_uid, absorbed_message_uids FROM messages INDEXED BY idx_messages_session_id "
+            "WHERE session_id = ? AND (active = 1 OR compacted = 1) AND _compressed_summary = 0 "
+            "AND absorbed_message_uids IS NOT NULL ORDER BY id", (session_id,)):
+        if not row["message_uid"]:
+            continue
+        for absorbed in _uid_list(row["absorbed_message_uids"]):
+            heads.setdefault(absorbed, row["message_uid"])
+    return heads

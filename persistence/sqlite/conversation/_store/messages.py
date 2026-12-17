@@ -23,7 +23,8 @@ from persistence.sqlite.conversation._store.sql_common import (
 )
 from functools import partial
 from persistence.sqlite.conversation._store.compaction_display import (
-    carried_text, display_copy_order_sql, durable_copy, later_copy_ids, not_a_later_copy_sql,
+    absorbed_heads_for_session, absorbed_heads_from_rows, carried_text, display_copy_order_sql, durable_copy,
+    fold_absorbed_or_carrier, later_copy_ids, not_a_later_copy_sql,
 )
 from persistence.sqlite.conversation._store.replayed_user import ReplayUserIndex
 from persistence.sqlite.conversation._store.core import REACTIONS_METADATA_KEY, _CONTENT_JSON_PREFIX, _CONVERSATION_ROW_COLUMNS
@@ -1124,12 +1125,16 @@ def _restated_uids(row) -> tuple[str, ...]:
     return (row["message_uid"],) if restated else ()
 
 
-def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
+def _fold_summary_carrier(row, key: Any, first_by_uid: dict,
+                          absorbed_heads: Optional[dict[str, str]] = None) -> Any:
     """The display identity both display reads give *row*, scanning rows in ``id`` order.
 
     A compaction carrier keeps its message's ``message_uid`` but not its content (the prior tail
     wrapped around the summary), so it is a copy of the first row with that uid: shown once. A
-    re-stated in-flight request is likewise a copy of the request it repeats (#131104)."""
+    re-stated in-flight request is likewise a copy of the request it repeats (#131104). *absorbed_heads*
+    (absorbed uid -> its carrier head's uid) extends the same copy rule to a non-summary merge and the
+    archived rows it absorbed (#171054); ``None`` keeps the rules to the summary carrier and the
+    re-statement."""
     uid = row["message_uid"]
     if not uid:
         return key
@@ -1138,6 +1143,8 @@ def _fold_summary_carrier(row, key: Any, first_by_uid: dict) -> Any:
         return folded
     if row["_compressed_summary"]:
         return first_by_uid.get(uid, key)
+    if absorbed_heads is not None and (folded := fold_absorbed_or_carrier(row, key, first_by_uid, absorbed_heads)) is not None:
+        return folded
     first_by_uid.setdefault(uid, key)
     return key
 
@@ -1164,7 +1171,8 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
     removed_ts: set[Any] = set()
     removed_first: dict[Any, int] = {}  # copy identity -> its first removed row (rows come in id order)
     rows = rows if isinstance(rows, list) else list(rows)
-    later_copies = later_copy_ids(holder, rows, display=drop_removed)
+    later_copies = later_copy_ids(holder, rows, display=drop_removed)  # a compacted tool result paints once, as its original
+    absorbed_heads = absorbed_heads_from_rows(rows)  # a non-summary merge folds to its head row (#171054)
     if drop_removed:
         # Every display key carries the row's timestamp third, so a live row can share a removed row's identity
         # only at one of the removed rows' timestamps; hash just those (a sha256 per live row cost a warm
@@ -1191,9 +1199,9 @@ def _dedupe_display_generations(holder: StoreHolder, rows, *, drop_removed: bool
         if _is_model_only_row(holder, row) or row["id"] in later_copies:
             continue
         key = key or _display_dedupe_key(holder, row)
-        # Only the summary carrier folds by uid: other rewritten copies (a pruned tool stub) must keep
-        # their archived original visible.
-        key = _fold_summary_carrier(row, key, uid_key)
+        # The summary carrier folds by uid, and so does a non-summary merge and the archived rows it
+        # absorbed (#171054): other rewritten copies (a pruned tool stub) keep their archived original visible.
+        key = _fold_summary_carrier(row, key, uid_key, absorbed_heads)
         if members is not None:
             members.setdefault(key, []).append(row["id"])
         cur = seen.get(key)
@@ -1228,6 +1236,7 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
     steer sidecar was keyed holds the prompt's identity, which the removed-row reads compare by."""
     first_id: dict[bytes, int] = {}
     uid_identity: dict[str, bytes] = {}  # message_uid -> its first copy's identity (the carrier rule)
+    absorbed_heads = absorbed_heads_for_session(conn, session_id)
     last_id = 0
     while True:
         rows = conn.execute(
@@ -1248,7 +1257,7 @@ def _reconcile_display_orders(holder: StoreHolder, conn, session_id: str) -> Non
                     updates.append((row["display_order"], identity, last_id))
                 continue
             identity = _fold_summary_carrier(
-                row, _display_identity(_display_dedupe_key(holder, row)), uid_identity)
+                row, _display_identity(_display_dedupe_key(holder, row)), uid_identity, absorbed_heads)
             # A row already holding this identity keeps its stored slot (an in-place prune changes a
             # row's content, not its place); otherwise the slot is the identity's first row.
             kept = row["display_order"] if row["display_identity"] == identity else None
