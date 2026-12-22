@@ -350,6 +350,13 @@ CREATE TABLE IF NOT EXISTS session_admissions (
 );
 CREATE INDEX IF NOT EXISTS session_admissions_pending
     ON session_admissions(target_session_id, status, seq);
+-- Worker adoption (``worker.adopt``, once per managed worker start) looks up the one
+-- started/unknown admission of a (generation, owner_epoch) inside the writer mutex
+-- (``_linked_worker_execution``); without this it scanned every admission ever stored,
+-- and status/owner_epoch/generation sit behind ``payload_json`` in the row, so the scan
+-- also read every payload's overflow pages.
+CREATE INDEX IF NOT EXISTS session_admissions_worker_link
+    ON session_admissions(generation, owner_epoch, status);
 -- Cron run history finds a job's unified-runtime runs by the scheduler principal's request ids
 -- (``cron:<job>:<execution>``); without this a lookup walked
 -- every cron admission of every job. Partial: interactive turns, the bulk of admissions, pay
