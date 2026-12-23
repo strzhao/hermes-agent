@@ -19,7 +19,7 @@ from typing import Any, Optional
 
 from hermes_cli.process_identity import is_owner_death_supervisor, release_process_groups
 from hermes_constants import get_hermes_home
-from tools.context import is_interrupted
+from tools.context import interrupt_reason, is_interrupted
 from tools.mcp.models import ServerSpec
 from tools.mcp.models import (
     _key_name,
@@ -138,7 +138,7 @@ def _run_on_mcp_loop(coro_or_factory, timeout: float = 30):
     while True:
         if is_interrupted():
             future.cancel()
-            raise InterruptedError("User sent a new message")
+            raise InterruptedError(interrupt_reason() or "User sent a new message")
         remaining = 0.1 if deadline is None else deadline - time.monotonic()
         if remaining <= 0:
             future.cancel()

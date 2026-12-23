@@ -191,6 +191,29 @@ def get_interrupt_reason() -> str | None:
         return _interrupt_reasons.get(threading.current_thread().ident)
 
 
+def thread_interrupt_reason(thread_id: int | None) -> str | None:
+    """User-safe interrupt cause recorded for *thread_id* (``None`` never has one)."""
+    if thread_id is None:
+        return None
+    with _lock:
+        return _interrupt_reasons.get(thread_id)
+
+
+def interrupt_reason() -> str | None:
+    """The user-safe cause recorded for the current thread's interrupt, if any.
+
+    Mirrors ``is_interrupted()``'s double check (current thread + acting-for tid)
+    so the cause is reachable on exactly the legs that read as interrupted.
+    ``None`` when the recorded cause is unknown; callers fall back to a generic
+    message rather than guessing an attribution (#133539).
+    """
+    for tid in (threading.current_thread().ident, acting_for_tid.get()):
+        reason = thread_interrupt_reason(tid)
+        if reason is not None:
+            return reason
+    return None
+
+
 def clear_current_thread_interrupt() -> None:
     """Clear any interrupt bit on the CURRENT thread: gives a user-approved command a clean
     slate right before it spawns its child, so a stale bit that landed during the blocking
